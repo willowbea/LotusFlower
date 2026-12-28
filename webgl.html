@@ -143,7 +143,7 @@
 
                 vShadowCoord = lightPosition.xyz*0.5 + 0.5;
 
-                gl_PointSize = 1.5;
+                gl_PointSize = 1.7;
 
                 // Surface normal
                 vec3 normal = normalize(aNormal);
@@ -311,6 +311,12 @@
             const centralVeinWidth = 0.045;
             const centralVeinStrength = 5.0;
 
+            // Secondary vein constants
+            const secondaryVeinCount = 4;
+            const secondaryVeinWidth = 0.035;
+            const secondaryVeinStrength = 4.5;
+            const secondaryVeinCurvature = 0.10;
+
             function petalSurface(u, v) {
                 const halfWidth = maxHalfWidth * Math.pow(Math.sin(Math.PI * Math.pow(u, shapeAsymmetry)), widthExponent);
 
@@ -383,6 +389,17 @@
                 const centralVein = Math.exp(-Math.pow(v/ centralVeinWidth, 2));
                 const centralVeinHighlight = centralVeinStrength * centralVein * Math.sin(Math.PI * u);
 
+                let secondaryVeins = 0;
+                for (let j = 1; j <= secondaryVeinCount; j++) {
+                    const baseVeinPosition = j / (secondaryVeinCount + 1);
+                    const curvature = secondaryVeinCurvature * Math.sin(Math.PI * u) * (1 - baseVeinPosition);
+                    const veinPosition = baseVeinPosition + curvature;
+                    const distanceFromVein = Math.abs(v) - veinPosition;
+                    const vein = Math.exp(-Math.pow(distanceFromVein / secondaryVeinWidth, 2));
+
+                    secondaryVeins += vein;
+                }
+                
                 // Colour gradient 
                 const shadingStrength = 0;
                 const gradientU = Math.pow(u, gradientExponent);
@@ -390,11 +407,13 @@
                 const hue = baseHue + (tipHue - 360 - baseHue) * gradientU;
                 const saturation = baseSaturation + (tipSaturation - baseSaturation) * gradientU;
                 const gradientLightness = baseLightness + (tipLightness - baseLightness) * gradientU;
+                
+                const secondaryVeinHighlight = secondaryVeinStrength * secondaryVeins * Math.sin(Math.PI * u);
 
                 const occlusionStrength = 10;
                 const occlusion = occlusionStrength * Math.pow(1 - u, 2);
                 const shading = shadingStrength * v * v * Math.sin(Math.PI * u);
-                const lightness = gradientLightness - shading - occlusion + centralVeinHighlight;
+                const lightness = gradientLightness - shading - occlusion + centralVeinHighlight + secondaryVeinHighlight;
 
                 const colour = hslToRgb(hue, saturation, lightness);
                 particles.push({
