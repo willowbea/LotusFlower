@@ -307,6 +307,10 @@
             const tipRise = innerTipRise + (outerTipRise - innerTipRise) * t;
             const cupDepth = 30;
 
+            // Petal vein constants
+            const centralVeinWidth = 0.045;
+            const centralVeinStrength = 5.0;
+
             function petalSurface(u, v) {
                 const halfWidth = maxHalfWidth * Math.pow(Math.sin(Math.PI * Math.pow(u, shapeAsymmetry)), widthExponent);
 
@@ -374,6 +378,10 @@
                 const worldX = petalCenterX - lotusCenterX + rotatedX;
                 const worldY = petalCenterY - lotusCenterY + rotatedY;
                 const worldZ = localZ;
+                
+                // Petal vein constants
+                const centralVein = Math.exp(-Math.pow(v/ centralVeinWidth, 2));
+                const centralVeinHighlight = centralVeinStrength * centralVein * Math.sin(Math.PI * u);
 
                 // Colour gradient 
                 const shadingStrength = 0;
@@ -386,7 +394,7 @@
                 const occlusionStrength = 10;
                 const occlusion = occlusionStrength * Math.pow(1 - u, 2);
                 const shading = shadingStrength * v * v * Math.sin(Math.PI * u);
-                const lightness = gradientLightness - shading - occlusion;
+                const lightness = gradientLightness - shading - occlusion + centralVeinHighlight;
 
                 const colour = hslToRgb(hue, saturation, lightness);
                 particles.push({
