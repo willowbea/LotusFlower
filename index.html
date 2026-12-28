@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Lotus Flower</title>
+    <style>
+        body {
+            margin: 0;
+            background: black;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+        canvas {
+            cursor: grab;
+            touch-action: none;
+        }
+
+        canvas:active {
+            cursor: grabbing;
+        }
+    </style>
+</head>
+
+<body>
+    <canvas id="canvas" width="600" height="600"></canvas> 
+
+    <script>
+        // Canvas constants
+        const canvas = document.getElementById("canvas"); // retrieves canvas element from HTML
+        const ctx = canvas.getContext("2d"); //ctx draws particles, lines, shapes and colours
+        
+        // Lotus constants
+        const lotusCenterX = canvas.width / 2;
+        const lotusCenterY = canvas.height / 2;
+
+        // Petal constants
+        const numPoints = 7000;
+        const numPetals = 28;
+        const shapeAsymmetry = 0.70;
+        const widthExponent = 1.00;
+
+        const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+        const spacing = 8; // how far successive petals move away from center of lotus
+
+        // 3-Dimensional constants
+        const viewAngleDegrees = 60;
+        let viewAngle = viewAngleDegrees * Math.PI / 180;
+        let rotationAngle = 0;
+
+        // Depth sorting
+        const particles = [];
+
+        function drawPetal(petalCenterX, petalCenterY, angle, petalLength, maxHalfWidth, numPoints, t) {
+            // Petal colouring constants
+            const baseHue = 32;
+            const baseSaturation = 35;
+            const baseLightness = 83;
+            
+            const tipHue = 330;
+            const tipSaturation = 80;
+            const tipLightness = 60;
+
+            const gradientExponent = 2.5
+            
+            // Petal 3-dimensional constants
+            const innerTipRise = 100;
+            const outerTipRise = 50;
+            const tipRise = innerTipRise + (outerTipRise - innerTipRise) * t;
+            const cupDepth = 25;
+            
+            for (let i = 0; i < numPoints; i++) {
+
+                const u = Math.random(); // percentage of the way along the petal (0 = base, 1 = tip)
+                const v = Math.random() * 2 - 1; // ranges from [-1,1] - width depends on this.
+
+                const halfWidth = maxHalfWidth * Math.pow(
+                    Math.sin(Math.PI * Math.pow(u, shapeAsymmetry)),
+                    widthExponent
+                );
+
+                // Coordinates relative to petal's base
+                const localY = -u * petalLength; // radial distance along the petal
+                const localX = v * halfWidth; // lateral distance across the petal
+                const localZ = tipRise * Math.pow(u, 2) + cupDepth * v * v * Math.sin(Math.PI * u); // vertical height
+
+                // Coordinates after rotation
+                const rotatedX = localX * Math.cos(angle) - localY * Math.sin(angle);
+                const rotatedY = localX * Math.sin(angle) + localY * Math.cos(angle);
+
+                // World coordinates
+                const worldX = petalCenterX - lotusCenterX + rotatedX;
+                const worldY = petalCenterY - lotusCenterY + rotatedY;
+                const worldZ = localZ;
+
+                // Colour gradient 
+                const shadingStrength = 20;
+                const gradientU = Math.pow(u, gradientExponent);
+
+                const hue = baseHue + (tipHue - 360 - baseHue) * gradientU;
+                const saturation = baseSaturation + (tipSaturation - baseSaturation) * gradientU;
+                const gradientLightness = baseLightness + (tipLightness - baseLightness) * gradientU;
+                
+                const shading = shadingStrength * v * v * Math.sin(Math.PI * u);                
+                const lightness = gradientLightness - shading;
+
+                const colour = `hsl(${hue}, ${saturation}%, ${lightness}%)`;
+                particles.push({
+                    x: worldX,
+                    y: worldY,
+                    z: worldZ,
+                    colour: colour
+                });
+            }
+        }
+
+        function drawLotus() {
+             for (let p = numPetals - 1; p >= 0; p--) { // p = petal index
+                const t = p / (numPetals - 1); // t = normalised position within entire lotus
+
+                const angle = p * goldenAngle;
+
+                const radius = spacing * Math.sqrt(p);
+
+                const petalCenterX = lotusCenterX + radius * Math.sin(angle);
+                const petalCenterY = lotusCenterY - radius * Math.cos(angle);
+
+                const petalLength = 80 + (230 - 80) * t;
+                const maxHalfWidth = 25 + (65 - 25) * t;
+
+                drawPetal(petalCenterX, petalCenterY, angle, petalLength, maxHalfWidth, numPoints, t);
+            }
+        }
+
+        function projectParticle(particle, cosRotation, sinRotation, cosView, sinView) {
+
+            const rotatedX = particle.x * cosRotation - particle.y * sinRotation;
+            const rotatedY = particle.x * sinRotation + particle.y * cosRotation;
+            
+            const finalX = lotusCenterX + rotatedX;
+            const finalY = lotusCenterY + rotatedY * cosView - particle.z * sinView;
+
+            const depth = rotatedY * sinView + particle.z * cosView;
+
+            return {
+                x: finalX,
+                y: finalY,
+                depth: depth,
+                colour: particle.colour
+            };
+        }
+
+        function renderLotus() {
+
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Calculate trigonometry once per frame
+            const cosRotation = Math.cos(rotationAngle);
+            const sinRotation = Math.sin(rotationAngle);
+            const cosView = Math.cos(viewAngle);
+            const sinView = Math.sin(viewAngle);
+
+            // Reduce detail while dragging
+            const stride = isDragging ? 7 : 1;
+            const projectedParticles = [];
+
+            for (let i = 0; i < particles.length; i += stride) {
+                projectedParticles.push(
+                    projectParticle(
+                        particles[i],
+                        cosRotation,
+                        sinRotation,
+                        cosView,
+                        sinView
+                    )
+                );
+            }
+
+            // Sort by camera depth
+            projectedParticles.sort((a, b) => a.depth - b.depth);
+
+            // Draw the particles
+            for (const particle of projectedParticles) {
+                ctx.fillStyle = particle.colour;
+                ctx.fillRect(particle.x, particle.y, 0.6, 0.6);
+            }
+        }
+
+        // Detecting mouse movement
+        let isDragging = false;
+
+        let previousMouseX = 0;
+        let previousMouseY = 0;
+
+        const sensitivity = 0.005;
+
+        let renderPending = false;
+
+        canvas.addEventListener("pointerdown", (event) => {
+            isDragging = true;
+
+            previousMouseX = event.clientX;
+            previousMouseY = event.clientY;
+
+            canvas.setPointerCapture(event.pointerId);
+        });
+
+        canvas.addEventListener("pointermove", (event) => {
+            if (!isDragging) return;
+
+            const deltaX = event.clientX - previousMouseX;
+            const deltaY = event.clientY - previousMouseY;
+
+            rotationAngle += deltaX * sensitivity;
+            viewAngle += deltaY * sensitivity;
+
+            previousMouseX = event.clientX;
+            previousMouseY = event.clientY;
+
+            if (!renderPending) {
+                renderPending = true;
+
+                requestAnimationFrame(() => {
+                    renderLotus();
+                    renderPending = false;
+                });
+            }
+        });
+
+        canvas.addEventListener("pointerup", () => {
+            isDragging = false;
+            requestRender();
+        });
+
+        canvas.addEventListener("pointercancel", () => {
+            isDragging = false;
+            requestRender();
+        });
+
+        function requestRender() {
+
+            if (!renderPending) {
+
+                renderPending = true;
+
+                requestAnimationFrame(() => {
+                    renderLotus();
+                    renderPending = false;
+                });
+            }
+        }
+
+        drawLotus();
+        renderLotus();
+
+    </script>
+</body>
+</html>
+

@@ -1,0 +1,985 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Lotus Flower</title>
+    <style>
+        body {
+            margin: 0;
+            background: black;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+
+        canvas {
+            cursor: grab;
+            touch-action: none;
+        }
+
+        canvas:active {
+            cursor: grabbing;
+        }
+    </style>
+</head>
+
+<body>
+    <canvas id="canvas" width="600" height="600"></canvas>
+
+    <script>
+        // Canvas constants
+        const canvas = document.getElementById("canvas"); // retrieves canvas element from HTML
+        const gl = canvas.getContext("webgl", {alpha: false});
+        if (!gl) {
+            throw new Error("webGL is not supported");
+        }
+
+        // For depth textures 
+        const depthExtension = gl.getExtension("WEBGL_depth_texture");
+        if (!depthExtension) {
+            throw new Error("Depth textures are not supported");
+        }
+
+        const shadowSize = 1024;
+
+        // Lotus constants
+        const lotusCenterX = canvas.width / 2;
+        const lotusCenterY = canvas.height / 2;
+
+        // Petal constants
+        const numPoints = 7000;
+        const numPetals = 28;
+        const shapeAsymmetry = 0.70;
+        const widthExponent = 1.00;
+
+        const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+        const spacing = 8; // how far successive petals move away from center of lotus
+
+        // 3-Dimensional constants
+        const viewAngleDegrees = 60;
+        let viewAngle = viewAngleDegrees * Math.PI / 180;
+        let rotationAngle = 0;
+
+        // Depth sorting
+        const particles = [];
+
+        const lightProjectionSource = `
+            vec3 getLightDirection() {
+                return normalize(vec3(-0.55, -0.35, 1.0));
+            }
+            
+            vec4 projectFromLight(vec3 position) {
+                vec3 lightDirection = getLightDirection();
+
+                vec3 right = normalize(cross(vec3(0.0, 0.0, 1.0), lightDirection));
+
+                vec3 up = cross(lightDirection, right);
+
+                float x = dot(position, right) / 320.0;
+                float y = dot(position, up) / 320.0;
+                float z = -dot(position, lightDirection) / 400.0;
+
+                return vec4(x, y, z, 1.0);
+
+            }
+        `;
+
+        const vertexSource = `
+            attribute vec3 aPosition;
+            attribute vec3 aColour;
+            attribute vec3 aNormal;
+            attribute float aTransmittance;
+
+            uniform float uRotationAngle;
+            uniform float uViewAngle;
+            uniform vec2 uCanvasSize;
+
+            varying mediump vec3 vColour;
+            varying highp vec3 vShadowCoord;
+            varying mediump float vDirectLight;
+            varying mediump float vTransmission;
+
+            ${lightProjectionSource}
+
+            void main() {
+
+                float directIllumination = 0.45;
+                float transmissionExponent = 0.65;
+            
+                float cosRotation = cos(uRotationAngle);
+                float sinRotation = sin(uRotationAngle);
+
+                float cosView = cos(uViewAngle);
+                float sinView = sin(uViewAngle);
+
+                // Horizontal rotation
+                float rotatedX =
+                    aPosition.x * cosRotation -
+                    aPosition.y * sinRotation;
+
+                float rotatedY =
+                    aPosition.x * sinRotation +
+                    aPosition.y * cosRotation;
+
+                // Vertical projection
+                float projectedY =
+                    rotatedY * cosView -
+                    aPosition.z * sinView;
+
+                // Camera depth
+                float depth =
+                    rotatedY * sinView +
+                    aPosition.z * cosView;
+
+                // Convert to WebGL coordinates
+                float clipX = 2.0 * rotatedX / uCanvasSize.x;
+                float clipY = -2.0 * projectedY / uCanvasSize.y;
+                float clipZ = -depth / 500.0;
+
+                gl_Position = vec4(clipX, clipY, clipZ, 1.0);
+                vec4 lightPosition = projectFromLight(aPosition);
+
+                vShadowCoord = lightPosition.xyz*0.5 + 0.5;
+
+                gl_PointSize = 1.5;
+
+                // Surface normal
+                vec3 normal = normalize(aNormal);
+
+                // Direction towards the camera
+                vec3 viewDirection = vec3(
+                    sinRotation * sinView,
+                    cosRotation * sinView,
+                    cosView
+                );
+
+                // Account for both sides of thin petals
+                if (dot(normal, viewDirection) < 0.0) {
+                    normal = -normal;
+                }
+
+                // Direction towards the light source
+                vec3 lightDirection = normalize(
+                    vec3(-0.55, -0.35, 1.0)
+                );
+
+                // Direct illumination
+                float diffuse = max(dot(normal, lightDirection), 0.0);
+
+                // Simulated light passing through the petal
+                float transmission = max(
+                    dot(-normal, lightDirection),
+                    0.0
+                );
+
+                // Combine all lighting effects
+                vDirectLight = directIllumination * diffuse;
+                vTransmission = pow(transmission, transmissionExponent) * aTransmittance;
+
+                vColour = aColour;
+            }
+        `;
+
+        const shadowVertexSource = `
+
+            attribute vec3 aPosition;
+
+            ${lightProjectionSource}
+
+            void main() {
+
+                gl_Position = projectFromLight(aPosition);
+
+                gl_PointSize = 3.0;
+            }
+        `;
+
+        const shadowFragmentSource = `
+            precision mediump float;
+            void main() {
+                float depth = gl_FragCoord.z;
+
+                gl_FragColor = vec4(depth, depth, depth, 1.0);
+            }
+        `;
+
+        const fragmentSource = `
+            precision highp float;
+
+            varying mediump vec3 vColour;
+            varying highp vec3 vShadowCoord;
+            varying mediump float vDirectLight;
+            varying mediump float vTransmission;
+
+            uniform highp sampler2D uShadowMap;
+
+            float calculateVisibility() {
+                
+                if (
+                    vShadowCoord.x < 0.0 ||
+                    vShadowCoord.x > 1.0 ||
+                    vShadowCoord.y < 0.0 ||
+                    vShadowCoord.y > 1.0 ||
+                    vShadowCoord.z < 0.0 ||
+                    vShadowCoord.z > 1.0
+                ) {
+                    return 1.0;
+                }
+
+                // PCF (Percentage-Closer Filtering)
+                float currentDepth = vShadowCoord.z;
+                float bias = 0.0025;
+
+                float texelSize = 1.0 / float(${shadowSize}); // width of one pixel within shadow texture
+                float shadowRadius = 3.0; // controls how far apart neighbouring samples are
+                float visibility = 0.0; // accumulates number of samples receiving illumination
+
+                for (int x = -1; x <= 1; x++) {
+                    for (int y = -1; y <= 1; y++) {
+
+                        vec2 offset = vec2(float(x), float(y))
+                            * texelSize * shadowRadius;
+
+                        float closestDepth = texture2D(
+                            uShadowMap,
+                            vShadowCoord.xy + offset
+                        ).r;
+
+                        if (currentDepth - bias <= closestDepth) {
+                            visibility += 1.0;
+                        }
+                    }
+                }
+
+                return visibility / 9.0;
+            }
+
+            void main() {
+
+                // Lighting constants
+                const float ambientIllumination = 0.60;
+                const float scatteringStrength = 0.30;
+                const vec3 scatteringTint = vec3(1.0, 0.55, 0.75);
+
+                float visibility = calculateVisibility();
+
+                // Surface illumination
+                vec3 surfaceLight = vColour *
+                    (ambientIllumination + vDirectLight * visibility);
+
+                // Subsurface scattering
+                vec3 scatteredLight = vColour
+                    * scatteringTint
+                    * vTransmission
+                    * scatteringStrength
+                    * visibility;
+
+                // Combine reflected and transmitted light
+                vec3 finalColour = surfaceLight + scatteredLight;
+
+                gl_FragColor = vec4(finalColour, 1.0);
+            }
+        `;
+
+        function drawPetal(petalCenterX, petalCenterY, angle, petalLength, maxHalfWidth, numPoints, t) {
+            // Petal colouring constants
+            const baseHue = 32;
+            const baseSaturation = 35;
+            const baseLightness = 83;
+
+            const tipHue = 330;
+            const tipSaturation = 80;
+            const tipLightness = 60;
+
+            const gradientExponent = 2.5
+
+            // Petal material constants
+            const baseThickness = 1.0;
+            const tipThickness = 0.20;
+            const edgeThinning = 0.45;
+            const absorptionStrength = 1.5;
+
+            // Petal 3-dimensional constants
+            const innerTipRise = 120;
+            const outerTipRise = 50;
+            const tipRise = innerTipRise + (outerTipRise - innerTipRise) * t;
+            const cupDepth = 30;
+
+            function petalSurface(u, v) {
+                const halfWidth = maxHalfWidth * Math.pow(Math.sin(Math.PI * Math.pow(u, shapeAsymmetry)), widthExponent);
+
+                const x = v * halfWidth;
+                const y = -u * petalLength;
+
+                const z = tipRise * u * u + cupDepth * v * v * Math.sin(Math.PI * u);
+
+                return [x, y, z];
+            }
+
+            function petalNormal(u, v) {
+                const epsilon = 0.001;
+
+                // Avoiding the singular points at the base and tip 
+                u = Math.max(epsilon, Math.min(1 - epsilon, u));
+
+                // Nearby points along the petal
+                const a = petalSurface(u - epsilon, v);
+                const b = petalSurface(u + epsilon, v);
+
+                // Nearby points across the petal
+                const c = petalSurface(u, Math.max(-1, v - epsilon));
+                const d = petalSurface(u, Math.min(1, v + epsilon));
+
+                // Tangent vectors
+                const tangentU = b.map((value, i) => value - a[i]);
+                const tangentV = d.map((value, i) => value - c[i]);
+
+                // Cross products
+                const nx = tangentU[1] * tangentV[2] - tangentU[2] * tangentV[1];
+                const ny = tangentU[2] * tangentV[0] - tangentU[0] * tangentV[2];
+                const nz = tangentU[0] * tangentV[1] - tangentU[1] * tangentV[0];
+
+                // Normalising vector
+                const length = Math.hypot(nx, ny, nz);
+
+                return length > 0 ? [nx / length, ny / length, nz / length] : [0, 0, 1];
+            }
+
+            for (let i = 0; i < numPoints; i++) {
+
+                const u = Math.random(); // percentage of the way along the petal (0 = base, 1 = tip)
+                const v = Math.random() * 2 - 1; // ranges from [-1,1] - width depends on this.
+                
+                const centerThickness = baseThickness + (tipThickness - baseThickness) * u;
+                const thickness = centerThickness * (1 - edgeThinning * v * v);
+
+                // Calculating how much light passes through
+                const transmittance = Math.exp(-absorptionStrength * thickness);
+
+                const [localX, localY, localZ] = petalSurface(u, v);
+                const [nx, ny, nz] = petalNormal(u, v);
+
+                // Coordinates after rotation
+                const rotatedX = localX * Math.cos(angle) - localY * Math.sin(angle);
+                const normalX = nx * Math.cos(angle) - ny * Math.sin(angle);
+
+                const rotatedY = localX * Math.sin(angle) + localY * Math.cos(angle);
+                const normalY = nx * Math.sin(angle) + ny * Math.cos(angle);
+
+                const normalZ = nz;
+
+                // World coordinates
+                const worldX = petalCenterX - lotusCenterX + rotatedX;
+                const worldY = petalCenterY - lotusCenterY + rotatedY;
+                const worldZ = localZ;
+
+                // Colour gradient 
+                const shadingStrength = 0;
+                const gradientU = Math.pow(u, gradientExponent);
+
+                const hue = baseHue + (tipHue - 360 - baseHue) * gradientU;
+                const saturation = baseSaturation + (tipSaturation - baseSaturation) * gradientU;
+                const gradientLightness = baseLightness + (tipLightness - baseLightness) * gradientU;
+
+                const occlusionStrength = 10;
+                const occlusion = occlusionStrength * Math.pow(1 - u, 2);
+                const shading = shadingStrength * v * v * Math.sin(Math.PI * u);
+                const lightness = gradientLightness - shading - occlusion;
+
+                const colour = hslToRgb(hue, saturation, lightness);
+                particles.push({
+                    x: worldX,
+                    y: worldY,
+                    z: worldZ,
+                    colour: colour,
+                    normal: [normalX, normalY, normalZ],
+                    transmittance: transmittance
+                });
+            }
+        }
+
+        function drawLotus() {
+            for (let p = numPetals - 1; p >= 0; p--) { // p = petal index
+                const t = p / (numPetals - 1); // t = normalised position within entire lotus
+
+                const angle = p * goldenAngle;
+
+                const radius = spacing * Math.sqrt(p);
+
+                const petalCenterX = lotusCenterX + radius * Math.sin(angle);
+                const petalCenterY = lotusCenterY - radius * Math.cos(angle);
+
+                const petalLength = 80 + (230 - 80) * t;
+                const maxHalfWidth = 25 + (65 - 25) * t;
+
+                drawPetal(petalCenterX, petalCenterY, angle, petalLength, maxHalfWidth, numPoints, t);
+            }
+        }
+
+        function drawReceptacle() {
+            const numPoints = 7000;
+            
+            const baseRadius = 13;
+            const topRadius = 27;
+
+            const baseZ = 8;
+            const topZ = 45;
+
+            for (let i = 0; i < numPoints; i++) {
+                const u = Math.random();
+                const angle = Math.random()* Math.PI * 2;
+                
+                const radius = baseRadius + (topRadius - baseRadius) * u;
+
+                const x = radius * Math.cos(angle);
+                const y = radius * Math.sin(angle);
+                const z = baseZ + (topZ - baseZ) * u;
+
+                const colour = hslToRgb(48, 75, 35 + 30 * u);
+
+                particles.push({
+                    x: x,
+                    y: y,
+                    z: z,
+                    colour: colour
+                });
+            }
+
+            for (let i = 0; i < 2500; i++) {
+
+                const radius = topRadius * Math.sqrt(Math.random());
+                const angle = Math.random() * Math.PI * 2;
+
+                const x = radius * Math.cos(angle);
+                const y = radius * Math.sin(angle);
+                const z = topZ;
+
+                const colour = hslToRgb(48, 75, 65);
+
+                particles.push({
+                    x: x,
+                    y: y,
+                    z: z,
+                    colour: colour
+                });
+            }
+
+            const numBumps = 19;
+            const bumpRadius = 2.5;
+
+            for (let n = 0; n < numBumps; n++) {
+
+                const angle = n * goldenAngle;
+
+                const radius = (topRadius - 4)
+                    * Math.sqrt((n + 0.5) / numBumps);
+
+                const centerX = radius * Math.cos(angle);
+                const centerY = radius * Math.sin(angle);
+
+                for (let i = 0; i < 80; i++) {
+
+                    const a = Math.random() * Math.PI * 2;
+                    const r = bumpRadius * Math.sqrt(Math.random());
+
+                    const x = centerX + r * Math.cos(a);
+                    const y = centerY + r * Math.sin(a);
+
+                    const z = topZ + Math.sqrt(
+                        bumpRadius * bumpRadius - r * r
+                    );
+
+                    particles.push({
+                        x: x,
+                        y: y,
+                        z: z,
+                        colour: hslToRgb(46, 65, 38)
+                    });
+                }
+            }
+        }
+
+        function drawStamens() {
+
+            const numStamens = 90;
+            const pointsPerStamen = 50;
+
+            for (let s = 0; s < numStamens; s++) {
+
+                const angle = s * Math.PI * 2 / numStamens;
+
+                const baseRadius = 14;
+                const tipRadius = 30 + Math.random() * 13;
+
+                const baseHeight = 8;
+                const tipHeight = 32 + Math.random() * 17;
+
+                for (let i = 0; i < pointsPerStamen; i++) {
+
+                    const u = Math.random();
+
+                    const radius = baseRadius
+                        + (tipRadius - baseRadius) * u * u;
+
+                    const x = radius * Math.cos(angle);
+                    const y = radius * Math.sin(angle);
+
+                    const z = baseHeight
+                        + (tipHeight - baseHeight) * u;
+
+                    particles.push({
+                        x: x,
+                        y: y,
+                        z: z,
+                        colour: hslToRgb(48, 85, 50 + 20 * u)
+                    });
+                }
+            }
+        }
+
+        function uploadParticles() {
+
+            const floatsPerParticle = 10;
+            const vertexData = new Float32Array(particles.length * floatsPerParticle);
+
+            for (let i = 0; i < particles.length; i++) {
+
+                const particle = particles[i];
+                const offset = i * floatsPerParticle;
+
+                // Position
+                vertexData[offset] = particle.x;
+                vertexData[offset + 1] = particle.y;
+                vertexData[offset + 2] = particle.z;
+
+                // Colour
+                vertexData[offset + 3] = particle.colour[0];
+                vertexData[offset + 4] = particle.colour[1];
+                vertexData[offset + 5] = particle.colour[2];
+
+                // Surface normal
+                const normal = particle.normal ?? [0, 0, 1];
+
+                vertexData[offset + 6] = normal[0];
+                vertexData[offset + 7] = normal[1];
+                vertexData[offset + 8] = normal[2];
+
+                // Material transmittance
+                vertexData[offset + 9] = particle.transmittance ?? 0.0; // default to zero transmittance if there is none
+            }
+
+            // Create and fill GPU buffer
+            const buffer = gl.createBuffer();
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+
+            gl.bufferData(
+                gl.ARRAY_BUFFER,
+                vertexData,
+                gl.STATIC_DRAW
+            );
+
+            // Attribute locations
+            const positionLocation = gl.getAttribLocation(program, "aPosition");
+
+            const colourLocation = gl.getAttribLocation(program, "aColour");
+
+            const normalLocation = gl.getAttribLocation(program, "aNormal");
+
+            const transmittanceLocation = gl.getAttribLocation(program, "aTransmittance");
+
+            // Each particle contains 36 bytes
+            const stride = floatsPerParticle * Float32Array.BYTES_PER_ELEMENT;
+
+            // Position attribute
+            gl.enableVertexAttribArray(positionLocation);
+
+            gl.vertexAttribPointer(
+                positionLocation, 3, gl.FLOAT, false, stride, 0
+            );
+
+            // Colour attribute
+            gl.enableVertexAttribArray(colourLocation);
+
+            gl.vertexAttribPointer(
+                colourLocation, 3, gl.FLOAT, false, stride, 12
+            );
+
+            // Normal attribute
+            gl.enableVertexAttribArray(normalLocation);
+
+            gl.vertexAttribPointer(
+                normalLocation, 3, gl.FLOAT, false, stride, 24
+            );
+
+            // Transmittance attribute
+            gl.enableVertexAttribArray(transmittanceLocation);
+            gl.vertexAttribPointer(
+                transmittanceLocation,
+                1,
+                gl.FLOAT,
+                false,
+                stride,
+                9 * Float32Array.BYTES_PER_ELEMENT
+            );        }
+
+        function renderLotus() {
+
+            gl.viewport(0, 0, canvas.width, canvas.height);
+
+            // Clear the canvas and depth buffer
+            gl.clearColor(0, 0, 0, 1);
+
+            gl.clear(
+                gl.COLOR_BUFFER_BIT |
+                gl.DEPTH_BUFFER_BIT
+            );
+
+            // Enable depth testing
+            gl.enable(gl.DEPTH_TEST);
+
+            // Update the shader uniforms
+            gl.uniform1f(rotationLocation, rotationAngle);
+
+            gl.uniform1f(viewLocation, viewAngle);
+
+            gl.uniform2f(
+                canvasSizeLocation,
+                canvas.width,
+                canvas.height
+            );
+
+            gl.activeTexture(gl.TEXTURE0);
+
+            gl.bindTexture(
+                gl.TEXTURE_2D,
+                shadowMap.depthTexture
+            );
+
+            gl.uniform1i(shadowMapLocation, 0);
+
+            // Draw every particle
+            gl.drawArrays(gl.POINTS, 0, particles.length);
+        }
+
+        function hslToRgb(h, s, l) {
+
+            // Normalise the colour components
+            h = ((h % 360) + 360) % 360;
+            s /= 100;
+            l /= 100;
+
+            const a = s * Math.min(l, 1 - l);
+
+            function channel(n) {
+                const k = (n + h / 30) % 12;
+
+                return l - a * Math.max(
+                    -1,
+                    Math.min(k - 3, 9 - k, 1)
+                );
+            }
+
+            return [channel(0), channel(8), channel(4)];
+        }
+
+        function compileShader(type, source) {
+
+            const shader = gl.createShader(type);
+
+            gl.shaderSource(shader, source);
+
+            gl.compileShader(shader);
+
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                throw new Error(gl.getShaderInfoLog(shader));
+            }
+
+            return shader;
+        }
+
+        function createShadowProgram() {
+
+            const shadowProgram = gl.createProgram();
+
+            const vertex = compileShader(
+                gl.VERTEX_SHADER, shadowVertexSource
+            );
+
+            const fragment = compileShader(
+                gl.FRAGMENT_SHADER, shadowFragmentSource
+            );
+
+            gl.attachShader(shadowProgram, vertex);
+            gl.attachShader(shadowProgram, fragment);
+
+            gl.bindAttribLocation(
+                shadowProgram, 0, "aPosition"
+            );
+
+            gl.linkProgram(shadowProgram);
+
+            if (!gl.getProgramParameter(
+                shadowProgram, gl.LINK_STATUS
+            )) {
+                throw new Error(
+                    gl.getProgramInfoLog(shadowProgram)
+                );
+            }
+
+            return shadowProgram;
+        }
+
+        // Allocating an empty 1024 x 1024 texture on GPU
+        function createShadowMap() {
+            const depthTexture = gl.createTexture();
+
+            gl.bindTexture(gl.TEXTURE_2D, depthTexture);
+
+            gl.texImage2D(
+                gl.TEXTURE_2D,
+                0,
+                gl.DEPTH_COMPONENT,
+                shadowSize,
+                shadowSize,
+                0,
+                gl.DEPTH_COMPONENT,
+                gl.UNSIGNED_SHORT,
+                null
+            );
+
+            // Configuring texture
+            gl.texParameteri(
+                gl.TEXTURE_2D,
+                gl.TEXTURE_MIN_FILTER,
+                gl.NEAREST
+            );
+
+            gl.texParameteri(
+                gl.TEXTURE_2D,
+                gl.TEXTURE_MAG_FILTER,
+                gl.NEAREST
+            );
+
+            gl.texParameteri(
+                gl.TEXTURE_2D,
+                gl.TEXTURE_WRAP_S,
+                gl.CLAMP_TO_EDGE
+            );
+
+            gl.texParameteri(
+                gl.TEXTURE_2D,
+                gl.TEXTURE_WRAP_T,
+                gl.CLAMP_TO_EDGE
+            );
+
+            // Attaching depth texture to frame buffer, so WebGL can write depth information directly into it.
+            const framebuffer = gl.createFramebuffer();
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+
+            gl.framebufferTexture2D(
+                gl.FRAMEBUFFER,
+                gl.DEPTH_ATTACHMENT,
+                gl.TEXTURE_2D,
+                depthTexture,
+                0
+            );
+
+            const colourBuffer = gl.createRenderbuffer();
+
+            gl.bindRenderbuffer(gl.RENDERBUFFER, colourBuffer);
+
+            gl.renderbufferStorage(
+                gl.RENDERBUFFER,
+                gl.RGBA4,
+                shadowSize,
+                shadowSize
+            );
+
+            gl.framebufferRenderbuffer(
+                gl.FRAMEBUFFER,
+                gl.COLOR_ATTACHMENT0,
+                gl.RENDERBUFFER,
+                colourBuffer
+            );
+
+            if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+                throw new Error("Shadow framebuffer is incomplete");
+            }
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.bindTexture(gl.TEXTURE_2D, null);
+            gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+
+            return {
+                framebuffer,
+                depthTexture,
+                colourBuffer
+            };
+        }
+
+        // Rendering into frame buffer
+        function renderShadowMap() {
+            gl.bindFramebuffer(
+                gl.FRAMEBUFFER,
+                shadowMap.framebuffer
+            );
+
+            gl.viewport(0,0, shadowSize, shadowSize);
+
+            gl.useProgram(shadowProgram);
+
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthMask(true);
+            gl.clearDepth(1.0);
+
+            gl.clear(
+                gl.COLOR_BUFFER_BIT |
+                gl.DEPTH_BUFFER_BIT
+            );
+
+            gl.drawArrays(gl.POINTS, 0, particles.length);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.useProgram(program);
+        }
+
+        function renderLightView() {
+            gl.useProgram(shadowProgram);
+
+            gl.viewport(0, 0, canvas.width, canvas.height);
+
+            gl.clearColor(1, 1, 1, 1);
+
+            gl.clear(
+                gl.COLOR_BUFFER_BIT |
+                gl.DEPTH_BUFFER_BIT
+            );
+
+            gl.enable(gl.DEPTH_TEST);
+
+            // gl.uniform1f(shadowTimeLocation, animationTime);
+
+            gl.drawArrays(gl.POINTS, 0, particles.length);
+
+            // Restore the original shader program
+            gl.useProgram(program);
+        }
+
+        // Detecting mouse movement
+        let isDragging = false;
+
+        let previousMouseX = 0;
+        let previousMouseY = 0;
+
+        const sensitivity = 0.005;
+
+        let renderPending = false;
+        let showLightView = false;
+
+        window.addEventListener("keydown", (event) => {
+
+            if (event.key.toLowerCase() === "d") {
+
+                showLightView = !showLightView;
+
+                requestRender();
+            }
+        });
+
+        canvas.addEventListener("pointerdown", (event) => {
+            isDragging = true;
+
+            previousMouseX = event.clientX;
+            previousMouseY = event.clientY;
+
+            canvas.setPointerCapture(event.pointerId);
+        });
+
+        canvas.addEventListener("pointermove", (event) => {
+            if (!isDragging) return;
+
+            const deltaX = event.clientX - previousMouseX;
+            const deltaY = event.clientY - previousMouseY;
+
+            rotationAngle += deltaX * sensitivity;
+            viewAngle += deltaY * sensitivity;
+
+            previousMouseX = event.clientX;
+            previousMouseY = event.clientY;
+
+            requestRender();
+        });
+
+        canvas.addEventListener("pointerup", () => {
+            isDragging = false;
+            requestRender();
+        });
+
+        canvas.addEventListener("pointercancel", () => {
+            isDragging = false;
+            requestRender();
+        });
+
+        function requestRender() {
+
+            if (!renderPending) {
+
+                renderPending = true;
+
+                requestAnimationFrame(() => {
+
+                    if (showLightView) {
+                        renderLightView();
+                    } else {
+                        renderLotus();
+                    }
+
+                    renderPending = false;
+                });
+            }
+        }
+
+        const vertexShader = compileShader(gl.VERTEX_SHADER, vertexSource);
+        const fragmentShader = compileShader(gl.FRAGMENT_SHADER, fragmentSource);
+
+        const program = gl.createProgram();
+
+        gl.attachShader(program, vertexShader);
+        gl.attachShader(program, fragmentShader);
+
+        gl.bindAttribLocation(program, 0, "aPosition");
+        gl.linkProgram(program);
+
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            throw new Error(gl.getProgramInfoLog(program));
+        }
+
+        gl.useProgram(program);
+
+        const rotationLocation = gl.getUniformLocation(program, "uRotationAngle");
+        const viewLocation = gl.getUniformLocation(program, "uViewAngle");
+        const shadowMapLocation = gl.getUniformLocation(program, "uShadowMap");
+        const canvasSizeLocation = gl.getUniformLocation(program, "uCanvasSize");
+
+        drawLotus();
+        drawReceptacle();
+        drawStamens();
+
+        uploadParticles();
+
+        const shadowProgram = createShadowProgram();
+        const shadowMap = createShadowMap();
+
+        renderShadowMap();
+
+        renderLotus();
+
+        console.log("Shadow map created successfully");
+
+    </script>
+</body>
+
+</html>
