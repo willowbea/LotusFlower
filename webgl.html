@@ -64,6 +64,7 @@
 
         // Particle movement constants
         const windWeightLocation = 5;
+        const bloomDataLocation = 6;
 
         // Depth sorting
         const particles = [];
@@ -107,7 +108,7 @@
                 const float flutterFrequency = 2.8;
                 const float flutterSpatialFrequency = 0.03;
 
-                float gust = 0.8 * 0.8 * sin(uTime * gustFrequency);
+                float gust = 0.5 + 0.5 * sin(uTime * gustFrequency);
                 float windStrength = mix(
                     minimumWindStrength, 
                     1.0, 
@@ -130,6 +131,81 @@
             }
         `;
 
+        const bloomSource = `
+            attribute vec4 aBloomData;
+
+            float getBloomTilt() {
+
+                const float bloomDuration = 6.0;
+                const float layerDelay = 2.0;
+
+                const float innerClosedTilt = 0.45;
+                const float outerClosedTilt = 1.25;
+
+                float layer = aBloomData.w;
+
+                if (layer < 0.0) {
+                    return 0.0;
+                }
+
+                float delay = (1.0 - layer) * layerDelay;
+
+                float bloomProgress = smoothstep(
+                    0.0,
+                    bloomDuration,
+                    uTime - delay
+                );
+
+                float closedTilt = mix(
+                    innerClosedTilt,
+                    outerClosedTilt,
+                    layer
+                );
+
+                return closedTilt * (1.0 - bloomProgress);
+            }
+
+            vec3 rotateBloomVector(vec3 value, float tilt) {
+
+                float angle = aBloomData.z;
+
+                vec2 radialDirection = vec2(
+                    sin(angle),
+                    -cos(angle)
+                );
+
+                vec2 tangentDirection = vec2(
+                    cos(angle),
+                    sin(angle)
+                );
+
+                float radial = dot(value.xy, radialDirection);
+                float lateral = dot(value.xy, tangentDirection);
+
+                float rotatedRadial =
+                    radial * cos(tilt)
+                    - value.z * sin(tilt);
+
+                float rotatedZ =
+                    radial * sin(tilt)
+                    + value.z * cos(tilt);
+
+                vec2 rotatedXY =
+                    radialDirection * rotatedRadial
+                    + tangentDirection * lateral;
+
+                return vec3(rotatedXY, rotatedZ);
+            }
+
+            vec3 bloomPosition(vec3 position, float tilt) {
+
+                vec3 pivot = vec3(aBloomData.xy, 0.0);
+
+                return pivot
+                    + rotateBloomVector(position - pivot, tilt);
+            }
+        `;
+
         const vertexSource = `
             attribute vec3 aPosition;
             attribute vec3 aColour;
@@ -149,9 +225,16 @@
 
             ${lightProjectionSource}
             ${windSource}
+            ${bloomSource}
 
             void main() {
-                vec3 position = animatePosition(aPosition);
+                float bloomTilt = getBloomTilt();
+                vec3 bloomedPosition = bloomPosition(
+                    aPosition,
+                    bloomTilt
+                );
+
+                vec3 position = animatePosition(bloomedPosition);
 
                 float directIllumination = 0.45;
                 float transmissionExponent = 0.65;
@@ -202,7 +285,7 @@
                 gl_PointSize = 3.5;
 
                 // Surface normal - direction perpendicular to petal surface
-                vec3 normal = normalize(aNormal);
+                vec3 normal = normalize(rotateBloomVector(aNormal, bloomTilt));
 
                 // Direction towards the camera
                 vec3 viewDirection = vec3(
@@ -260,10 +343,18 @@
 
             ${lightProjectionSource}
             ${windSource}
+            ${bloomSource}
 
             void main() {
 
-                vec3 position = animatePosition(aPosition);
+                float bloomTilt = getBloomTilt();
+
+                vec3 bloomedPosition = bloomPosition(
+                    aPosition,
+                    bloomTilt
+                );
+
+                vec3 position = animatePosition(bloomedPosition);
 
                 gl_Position = projectFromLight(position);
 
@@ -362,7 +453,7 @@
                 // Combine reflected and transmitted light
                 vec3 finalColour = surfaceLight + scatteredLight + specularLight;
 
-                gl_FragColor = vec4(vec3(finalColour), 1.0);
+                gl_FragColor = vec4(finalColour, 1.0);
             }
         `;
 
@@ -409,6 +500,14 @@
             // Swaying constants
             const innerPetalFlexibility = 0.35;
             const outerPetalFlexibility = 1.0;
+
+            // Bloom constants
+            const bloomData = [
+                petalCenterX - lotusCenterX,
+                petalCenterY - lotusCenterY,
+                angle,
+                t
+            ];
 
             const petalFlexibility = innerPetalFlexibility + (outerPetalFlexibility - innerPetalFlexibility) * t;
 
@@ -550,7 +649,8 @@
                     normal: [normalX, normalY, normalZ],
                     transmittance: transmittance,
                     roughness: roughness,
-                    windWeight: windWeight
+                    windWeight: windWeight,
+                    bloomData: bloomData
                 });
             }
         }
@@ -579,8 +679,8 @@
             const baseRadius = 13;
             const topRadius = 27;
 
-            const baseZ = 8;
-            const topZ = 45;
+            const baseZ = 5;
+            const topZ = 40;
 
             for (let i = 0; i < numPoints; i++) {
                 const u = Math.random();
@@ -820,6 +920,41 @@
                 0,
                 0
             );
+
+            const bloomValues = new Float32Array(
+                particles.length * 4
+            );
+
+            const staticBloomData = [0, 0, 0, -1];
+
+            for (let i = 0; i < particles.length; i++) {
+
+                bloomValues.set(
+                    particles[i].bloomData ?? staticBloomData,
+                    i * 4
+                );
+            }
+
+            const bloomBuffer = gl.createBuffer();
+
+            gl.bindBuffer(gl.ARRAY_BUFFER, bloomBuffer);
+
+            gl.bufferData(
+                gl.ARRAY_BUFFER,
+                bloomValues,
+                gl.STATIC_DRAW
+            );
+
+            gl.enableVertexAttribArray(bloomDataLocation);
+
+            gl.vertexAttribPointer(
+                bloomDataLocation,
+                4,
+                gl.FLOAT,
+                false,
+                0,
+                0
+            );
         }
 
         function renderLotus(time) {
@@ -922,6 +1057,8 @@
             gl.bindAttribLocation(
                 shadowProgram, windWeightLocation, "aWindWeight"
             );
+
+            gl.bindAttribLocation(shadowProgram, bloomDataLocation, "aBloomData");
 
             gl.linkProgram(shadowProgram);
 
@@ -1094,8 +1231,11 @@
         window.addEventListener("keydown", (event) => {
 
             if (event.key.toLowerCase() === "d") {
-
                 showLightView = !showLightView;
+            }
+
+            if (event.key.toLowerCase() === "b") {
+                animationStart = null;
             }
         });
 
@@ -1139,6 +1279,7 @@
 
         gl.bindAttribLocation(program, 0, "aPosition");
         gl.bindAttribLocation(program, windWeightLocation, "aWindWeight");
+        gl.bindAttribLocation(program, bloomDataLocation, "aBloomData");
 
         gl.linkProgram(program);
 
