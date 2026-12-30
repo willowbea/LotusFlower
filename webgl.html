@@ -53,6 +53,7 @@
         const numPetals = 28;
         const shapeAsymmetry = 0.70;
         const widthExponent = 1.00;
+        const petalOpacity = 0.60;
 
         const goldenAngle = Math.PI * (3 - Math.sqrt(5));
         const spacing = 8; // how far successive petals move away from center of lotus
@@ -318,6 +319,7 @@
             varying mediump float vDirectLight;
             varying mediump float vTransmission;
             varying mediump float vSpecular;
+            varying mediump float vFresnel;
 
             ${lightProjectionSource}
             ${windSource}
@@ -394,6 +396,18 @@
                 if (dot(normal, viewDirection) < 0.0) {
                     normal = -normal;
                 }
+
+                // Fresnel reflectivity
+                const float baseReflectance = 0.04;
+                const float fresnelExponent = 5.0;
+
+                float facing = clamp(
+                    dot(normal, viewDirection),
+                    0.0,
+                    1.0
+                );
+
+                vFresnel = baseReflectance + (1.0 - baseReflectance) * pow(1.0 - facing, fresnelExponent);
 
                 // Direction towards the light source
                 vec3 lightDirection = normalize(
@@ -475,8 +489,11 @@
             varying mediump float vDirectLight;
             varying mediump float vTransmission;
             varying mediump float vSpecular;
+            varying mediump float vFresnel;
 
             uniform highp sampler2D uShadowMap;
+            uniform float uOpacity;
+            uniform float uGlassStrength;
 
             float calculateVisibility() {
                 
@@ -549,7 +566,28 @@
                 // Combine reflected and transmitted light
                 vec3 finalColour = surfaceLight + scatteredLight + specularLight;
 
-                gl_FragColor = vec4(finalColour, 1.0);
+                // Glass material constants
+                const vec3 reflectionTint = vec3(1.0, 0.92, 0.97);
+                const float reflectionStrength = 0.85;
+                const float edgeOpacity = 0.95;
+
+                float glassFresnel = vFresnel * uGlassStrength;
+
+                // Make grazing surfaces more reflective
+                finalColour = mix(
+                    finalColour,
+                    reflectionTint,
+                    glassFresnel * reflectionStrength
+                );
+
+                // Make reflective edges more opaque
+                float finalOpacity = mix(
+                    uOpacity,
+                    max(uOpacity, edgeOpacity),
+                    glassFresnel
+                );
+
+                gl_FragColor = vec4(finalColour, finalOpacity);
             }
         `;
 
@@ -1120,11 +1158,42 @@
             // // Draw every particle
             // gl.drawArrays(gl.POINTS, 0, particles.length);
 
-            // Draw continuous petal surfaces
-            gl.drawArrays(gl.TRIANGLES, 0, petalVertexCount);
+            // Render the opaque centre
+            gl.disable(gl.BLEND);
+            gl.depthMask(true);
 
-            // Drawing center as particles
-            gl.drawArrays(gl.POINTS, petalVertexCount, centerPointCount);
+            gl.uniform1f(opacityLocation, 1.0);
+            gl.uniform1f(glassStrengthLocation, 0.0);
+
+            gl.drawArrays(
+                gl.POINTS,
+                petalVertexCount,
+                centerPointCount
+            );
+
+            // Enable transparency
+            gl.enable(gl.BLEND);
+
+            gl.blendFunc(
+                gl.SRC_ALPHA,
+                gl.ONE_MINUS_SRC_ALPHA
+            );
+
+            // Prevent transparent petals from blocking subsequent petals
+            gl.depthMask(false);
+
+            gl.uniform1f(opacityLocation, petalOpacity);
+            gl.uniform1f(glassStrengthLocation, 1.0);
+
+            gl.drawArrays(
+                gl.TRIANGLES,
+                0,
+                petalVertexCount
+            );
+
+            // Restore WebGL settings
+            gl.depthMask(true);
+            gl.disable(gl.BLEND);
         }
 
         function hslToRgb(h, s, l) {
@@ -1314,7 +1383,9 @@
                 gl.DEPTH_BUFFER_BIT
             );
 
-            gl.drawArrays(gl.POINTS, 0, particles.length);
+            gl.drawArrays(gl.TRIANGLES, 0, petalVertexCount);
+            gl.drawArrays(gl.POINTS, petalVertexCount, centerPointCount);
+
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.useProgram(program);
         }
@@ -1336,7 +1407,8 @@
 
             // gl.uniform1f(shadowTimeLocation, animationTime);
 
-            gl.drawArrays(gl.POINTS, 0, particles.length);
+            gl.drawArrays(gl.TRIANGLES, 0, petalVertexCount);
+            gl.drawArrays(gl.POINTS, petalVertexCount, centerPointCount);
 
             // Restore the original shader program
             gl.useProgram(shadowProgram);
@@ -1422,6 +1494,8 @@
         const shadowMapLocation = gl.getUniformLocation(program, "uShadowMap");
         const canvasSizeLocation = gl.getUniformLocation(program, "uCanvasSize");
         const timeLocation = gl.getUniformLocation(program, "uTime");
+        const opacityLocation = gl.getUniformLocation(program, "uOpacity");
+        const glassStrengthLocation = gl.getUniformLocation(program, "uGlassStrength");
 
         drawLotus();
         const petalVertexCount = particles.length;
