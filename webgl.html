@@ -71,6 +71,7 @@
             }
             
             vec4 projectFromLight(vec3 position) {
+                // Direction towards light
                 vec3 lightDirection = getLightDirection();
 
                 vec3 right = normalize(cross(vec3(0.0, 0.0, 1.0), lightDirection));
@@ -100,6 +101,7 @@
             varying highp vec3 vShadowCoord;
             varying mediump float vDirectLight;
             varying mediump float vTransmission;
+            varying mediump float vSpecular;
 
             ${lightProjectionSource}
 
@@ -107,7 +109,8 @@
 
                 float directIllumination = 0.45;
                 float transmissionExponent = 0.65;
-            
+                const float specularExponent = 5.0;
+
                 float cosRotation = cos(uRotationAngle);
                 float sinRotation = sin(uRotationAngle);
 
@@ -143,9 +146,9 @@
 
                 vShadowCoord = lightPosition.xyz*0.5 + 0.5;
 
-                gl_PointSize = 1.7;
+                gl_PointSize = 3.5;
 
-                // Surface normal
+                // Surface normal - direction perpendicular to petal surface
                 vec3 normal = normalize(aNormal);
 
                 // Direction towards the camera
@@ -174,9 +177,25 @@
                     0.0
                 );
 
+                // Specular reflection 
+                vec3 reflectionDirection = reflect(
+                    -lightDirection,
+                    normal    
+                );
+
+                float specularAlignment = max(
+                    dot(reflectionDirection, viewDirection),
+                    0.0
+                );
+
+                vSpecular = 0.0;
+
                 // Combine all lighting effects
                 vDirectLight = directIllumination * diffuse;
                 vTransmission = pow(transmission, transmissionExponent) * aTransmittance;
+                if (diffuse > 0.0) {
+                    vSpecular = pow(specularAlignment, specularExponent);
+                }
 
                 vColour = aColour;
             }
@@ -212,6 +231,7 @@
             varying highp vec3 vShadowCoord;
             varying mediump float vDirectLight;
             varying mediump float vTransmission;
+            varying mediump float vSpecular;
 
             uniform highp sampler2D uShadowMap;
 
@@ -262,6 +282,8 @@
                 const float ambientIllumination = 0.60;
                 const float scatteringStrength = 0.30;
                 const vec3 scatteringTint = vec3(1.0, 0.55, 0.75);
+                const float specularStrength = 0.40;
+                const vec3 specularTint = vec3(1.0, 0.95, 0.92);
 
                 float visibility = calculateVisibility();
 
@@ -276,10 +298,15 @@
                     * scatteringStrength
                     * visibility;
 
+                vec3 specularLight = specularTint
+                    * vSpecular
+                    * specularStrength
+                    * visibility;
+                
                 // Combine reflected and transmitted light
-                vec3 finalColour = surfaceLight + scatteredLight;
+                vec3 finalColour = surfaceLight + scatteredLight + specularLight;
 
-                gl_FragColor = vec4(finalColour, 1.0);
+                gl_FragColor = vec4(vec3(finalColour), 1.0);
             }
         `;
 
@@ -310,12 +337,14 @@
             // Petal vein constants
             const centralVeinWidth = 0.045;
             const centralVeinStrength = 5.0;
+            const centralVeinHeight = 0.8;
 
             // Secondary vein constants
             const secondaryVeinCount = 4;
             const secondaryVeinWidth = 0.035;
             const secondaryVeinStrength = 4.5;
             const secondaryVeinCurvature = 0.10;
+            const secondaryVeinHeight = 0.25;
 
             function petalSurface(u, v) {
                 const halfWidth = maxHalfWidth * Math.pow(Math.sin(Math.PI * Math.pow(u, shapeAsymmetry)), widthExponent);
@@ -323,7 +352,11 @@
                 const x = v * halfWidth;
                 const y = -u * petalLength;
 
-                const z = tipRise * u * u + cupDepth * v * v * Math.sin(Math.PI * u);
+                const veins = petalVeins(u, v);
+
+                const veinRelief = centralVeinHeight * veins.central + secondaryVeinHeight * veins.secondary;
+
+                const z = tipRise * u * u + cupDepth * v * v * Math.sin(Math.PI * u) + veinRelief;
 
                 return [x, y, z];
             }
@@ -357,6 +390,29 @@
                 return length > 0 ? [nx / length, ny / length, nz / length] : [0, 0, 1];
             }
 
+            function petalVeins(u, v) {
+
+                const veinFade = Math.sin(Math.PI * u);
+                const centralVein = Math.exp(-Math.pow(v / centralVeinWidth, 2));
+                let secondaryVeins = 0;
+
+                for (let j = 1; j <= secondaryVeinCount; j++) {
+
+                    const baseVeinPosition = j / (secondaryVeinCount + 1);
+                    const curvature = secondaryVeinCurvature * veinFade * (1 - baseVeinPosition);
+                    const veinPosition = baseVeinPosition + curvature;
+                    const distanceFromVein = Math.abs(v) - veinPosition;
+                    const vein = Math.exp(-Math.pow(distanceFromVein / secondaryVeinWidth,2));
+
+                    secondaryVeins += vein;
+                }
+
+                return {
+                    central: centralVein * veinFade,
+                    secondary: secondaryVeins * veinFade
+                };
+            }
+
             for (let i = 0; i < numPoints; i++) {
 
                 const u = Math.random(); // percentage of the way along the petal (0 = base, 1 = tip)
@@ -384,10 +440,6 @@
                 const worldX = petalCenterX - lotusCenterX + rotatedX;
                 const worldY = petalCenterY - lotusCenterY + rotatedY;
                 const worldZ = localZ;
-                
-                // Petal vein constants
-                const centralVein = Math.exp(-Math.pow(v/ centralVeinWidth, 2));
-                const centralVeinHighlight = centralVeinStrength * centralVein * Math.sin(Math.PI * u);
 
                 let secondaryVeins = 0;
                 for (let j = 1; j <= secondaryVeinCount; j++) {
@@ -408,7 +460,10 @@
                 const saturation = baseSaturation + (tipSaturation - baseSaturation) * gradientU;
                 const gradientLightness = baseLightness + (tipLightness - baseLightness) * gradientU;
                 
-                const secondaryVeinHighlight = secondaryVeinStrength * secondaryVeins * Math.sin(Math.PI * u);
+                // Petal vein constants
+                const veins = petalVeins(u, v);
+                const centralVeinHighlight = centralVeinStrength * veins.central;
+                const secondaryVeinHighlight = secondaryVeinStrength * veins.secondary;
 
                 const occlusionStrength = 10;
                 const occlusion = occlusionStrength * Math.pow(1 - u, 2);
