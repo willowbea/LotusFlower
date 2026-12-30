@@ -47,6 +47,9 @@
         // Lotus constants
         const lotusCenterX = canvas.width / 2;
         const lotusCenterY = canvas.height / 2;
+        const lightCoreRadius = 8; 
+        const lightCoreZ = 10;
+        const lightCoreColour = [0.83, 0.95, 1.0];
 
         // Petal constants
         const numPoints = 7000;
@@ -54,6 +57,16 @@
         const shapeAsymmetry = 0.70;
         const widthExponent = 1.00;
         const petalOpacity = 0.60;
+
+        const numCorePetals = 6;
+        const corePetalLength = 36;
+        const corePetalHalfWidth = 19;
+        const corePetalBaseRadius = 5;
+
+        const numMiddlePetals = 8;
+        const middlePetalLength = 65;
+        const middlePetalHalfWidth = 27;
+        const middlePetalBaseRadius = 14;
 
         const goldenAngle = Math.PI * (3 - Math.sqrt(5));
         const spacing = 8; // how far successive petals move away from center of lotus
@@ -313,6 +326,7 @@
             uniform float uRotationAngle;
             uniform float uViewAngle;
             uniform vec2 uCanvasSize;
+            uniform vec3 uCorePosition;
 
             varying mediump vec3 vColour;
             varying highp vec3 vShadowCoord;
@@ -320,6 +334,7 @@
             varying mediump float vTransmission;
             varying mediump float vSpecular;
             varying mediump float vFresnel;
+            varying mediump float vCoreLight;
 
             ${lightProjectionSource}
             ${windSource}
@@ -444,6 +459,27 @@
                 }
 
                 vColour = aColour;
+
+                // Internal point light
+                const float coreLightStrength = 3.0;
+                const float coreLightRange = 70.0;
+
+                vec3 toCore = uCorePosition - position;
+
+                float coreDistance = length(toCore);
+
+                vec3 coreDirection = toCore / max(coreDistance, 0.001);
+
+                // Allow illumination on both sides of the thin petals
+                float coreDiffuse = abs(dot(normal, coreDirection));
+
+                float attenuation = 1.0 / (
+                    1.0 + pow(coreDistance / coreLightRange, 2.0)
+                );
+
+                vCoreLight = coreLightStrength
+                    * coreDiffuse
+                    * attenuation;
             }
         `;
 
@@ -490,10 +526,12 @@
             varying mediump float vTransmission;
             varying mediump float vSpecular;
             varying mediump float vFresnel;
+            varying mediump float vCoreLight;
 
             uniform highp sampler2D uShadowMap;
             uniform float uOpacity;
             uniform float uGlassStrength;
+            uniform float uCoreEmission;
 
             float calculateVisibility() {
                 
@@ -571,6 +609,17 @@
                 const float reflectionStrength = 0.85;
                 const float edgeOpacity = 0.95;
 
+                finalColour = mix(
+                    finalColour,
+                    vColour,
+                    uCoreEmission
+                );
+
+                const vec3 coreLightTint = vec3(0.76, 0.91, 1.0);
+                
+                vec3 internalLight = coreLightTint * vCoreLight * uGlassStrength;
+                finalColour += internalLight;
+
                 float glassFresnel = vFresnel * uGlassStrength;
 
                 // Make grazing surfaces more reflective
@@ -591,7 +640,7 @@
             }
         `;
 
-        function drawPetal(petalCenterX, petalCenterY, angle, petalLength, maxHalfWidth, numPoints, t) {
+        function drawPetal(petalCenterX, petalCenterY, angle, petalLength, maxHalfWidth, numPoints, t, isCorePetal, isMiddlePetal = false) {
             // Petal colouring constants
             const baseHue = 32;
             const baseSaturation = 35;
@@ -612,8 +661,23 @@
             // Petal 3-dimensional constants
             const innerTipRise = 120;
             const outerTipRise = 50;
-            const tipRise = innerTipRise + (outerTipRise - innerTipRise) * t;
+
+            const corePetalTipRise = 80;
+            const middlePetalTipRise = 75;
+
             const cupDepth = 30;
+
+            const tipRise = isCorePetal
+                ? corePetalTipRise
+                : isMiddlePetal
+                    ? middlePetalTipRise
+                    : innerTipRise + (outerTipRise - innerTipRise) * t;
+
+            const inwardCurl = isCorePetal 
+                ? 0.50 
+                : isMiddlePetal
+                    ? 0.35
+                    : 0.0;
 
             // Petal vein constants
             const centralVeinWidth = 0.045;
@@ -649,7 +713,7 @@
                 const halfWidth = maxHalfWidth * Math.pow(Math.sin(Math.PI * Math.pow(u, shapeAsymmetry)), widthExponent);
 
                 const x = v * halfWidth;
-                const y = -u * petalLength;
+                const y = -u * petalLength * (1.0 - inwardCurl * u * u);
 
                 const veins = petalVeins(u, v);
 
@@ -815,141 +879,102 @@
             }
         }
 
+        function drawMiddlePetals() {
+            const angleOffset = Math.PI / numMiddlePetals;
+
+            const t = (numCorePetals - 0.5) / (numPetals - 1);
+
+            for (let p = 0; p < numMiddlePetals; p++) {
+                const angle = p * 2 * Math.PI / numMiddlePetals + angleOffset;
+
+                const petalCenterX = lotusCenterX + middlePetalBaseRadius * Math.sin(angle);
+
+                const petalCenterY = lotusCenterY - middlePetalBaseRadius * Math.cos(angle);
+
+                drawPetal(
+                    petalCenterX,
+                    petalCenterY,
+                    angle,
+                    middlePetalLength,
+                    middlePetalHalfWidth,
+                    numPoints,
+                    t,
+                    false,
+                    true
+                );
+            }
+        }
+
         function drawLotus() {
             for (let p = numPetals - 1; p >= 0; p--) { // p = petal index
-                const t = p / (numPetals - 1); // t = normalised position within entire lotus
+                
+                if (p === numCorePetals - 1) {
+                    drawMiddlePetals();
+                }
+                
+                const t = p / (numPetals - 1);
+                const isCorePetal = p < numCorePetals;
 
-                const angle = p * goldenAngle;
+                const angle = isCorePetal
+                    ? p * 2 * Math.PI / numCorePetals
+                    : p * goldenAngle;
 
-                const radius = spacing * Math.sqrt(p);
+                const radius = isCorePetal
+                    ? corePetalBaseRadius
+                    : spacing * Math.sqrt(p);
 
                 const petalCenterX = lotusCenterX + radius * Math.sin(angle);
                 const petalCenterY = lotusCenterY - radius * Math.cos(angle);
 
-                const petalLength = 80 + (230 - 80) * t;
-                const maxHalfWidth = 25 + (65 - 25) * t;
+                const petalLength = isCorePetal
+                    ? corePetalLength
+                    : 80 + (230 - 80) * t;
 
-                drawPetal(petalCenterX, petalCenterY, angle, petalLength, maxHalfWidth, numPoints, t);
+                const maxHalfWidth = isCorePetal
+                    ? corePetalHalfWidth
+                    : 25 + (65 - 25) * t;
+
+                drawPetal(petalCenterX, petalCenterY, angle, petalLength, maxHalfWidth, numPoints, t, isCorePetal);
             }
         }
 
-        function drawReceptacle() {
-            const numPoints = 7000;
-            
-            const baseRadius = 13;
-            const topRadius = 27;
+        function drawLightCore() {
+            const latitudeSegments = 16;
+            const longitudeSegments = 32;
 
-            const baseZ = 5;
-            const topZ = 40;
+            function createCoreVertex(latitude, longitude) {
+                const nx = Math.cos(latitude) * Math.cos(longitude);
+                const ny = Math.cos(latitude) * Math.sin(longitude);
+                const nz = Math.sin(latitude);
 
-            for (let i = 0; i < numPoints; i++) {
-                const u = Math.random();
-                const angle = Math.random()* Math.PI * 2;
-                
-                const radius = baseRadius + (topRadius - baseRadius) * u;
-
-                const x = radius * Math.cos(angle);
-                const y = radius * Math.sin(angle);
-                const z = baseZ + (topZ - baseZ) * u;
-
-                const colour = hslToRgb(48, 75, 35 + 30 * u);
-
-                particles.push({
-                    x: x,
-                    y: y,
-                    z: z,
-                    colour: colour
-                });
+                return {
+                    x: lightCoreRadius * nx,
+                    y: lightCoreRadius * ny,
+                    z: lightCoreZ + lightCoreRadius * nz,
+                    colour: lightCoreColour,
+                    normal: [nx, ny, nz]
+                };
             }
 
-            for (let i = 0; i < 2500; i++) {
+            for (let i = 0; i < latitudeSegments; i++) {
+                for (let j = 0; j < longitudeSegments; j++) {
 
-                const radius = topRadius * Math.sqrt(Math.random());
-                const angle = Math.random() * Math.PI * 2;
+                    const lat0 = -Math.PI / 2
+                        + Math.PI * i / latitudeSegments;
 
-                const x = radius * Math.cos(angle);
-                const y = radius * Math.sin(angle);
-                const z = topZ;
+                    const lat1 = -Math.PI / 2
+                        + Math.PI * (i + 1) / latitudeSegments;
 
-                const colour = hslToRgb(48, 75, 65);
+                    const lon0 = 2 * Math.PI * j / longitudeSegments;
+                    const lon1 = 2 * Math.PI * (j + 1) / longitudeSegments;
 
-                particles.push({
-                    x: x,
-                    y: y,
-                    z: z,
-                    colour: colour
-                });
-            }
+                    const a = createCoreVertex(lat0, lon0);
+                    const b = createCoreVertex(lat1, lon0);
+                    const c = createCoreVertex(lat0, lon1);
+                    const d = createCoreVertex(lat1, lon1);
 
-            const numBumps = 19;
-            const bumpRadius = 2.5;
-
-            for (let n = 0; n < numBumps; n++) {
-
-                const angle = n * goldenAngle;
-
-                const radius = (topRadius - 4)
-                    * Math.sqrt((n + 0.5) / numBumps);
-
-                const centerX = radius * Math.cos(angle);
-                const centerY = radius * Math.sin(angle);
-
-                for (let i = 0; i < 80; i++) {
-
-                    const a = Math.random() * Math.PI * 2;
-                    const r = bumpRadius * Math.sqrt(Math.random());
-
-                    const x = centerX + r * Math.cos(a);
-                    const y = centerY + r * Math.sin(a);
-
-                    const z = topZ + Math.sqrt(
-                        bumpRadius * bumpRadius - r * r
-                    );
-
-                    particles.push({
-                        x: x,
-                        y: y,
-                        z: z,
-                        colour: hslToRgb(46, 65, 38)
-                    });
-                }
-            }
-        }
-
-        function drawStamens() {
-
-            const numStamens = 90;
-            const pointsPerStamen = 50;
-
-            for (let s = 0; s < numStamens; s++) {
-
-                const angle = s * Math.PI * 2 / numStamens;
-
-                const baseRadius = 14;
-                const tipRadius = 30 + Math.random() * 13;
-
-                const baseHeight = 8;
-                const tipHeight = 32 + Math.random() * 17;
-
-                for (let i = 0; i < pointsPerStamen; i++) {
-
-                    const u = Math.random();
-
-                    const radius = baseRadius
-                        + (tipRadius - baseRadius) * u * u;
-
-                    const x = radius * Math.cos(angle);
-                    const y = radius * Math.sin(angle);
-
-                    const z = baseHeight
-                        + (tipHeight - baseHeight) * u;
-
-                    particles.push({
-                        x: x,
-                        y: y,
-                        z: z,
-                        colour: hslToRgb(48, 85, 50 + 20 * u)
-                    });
+                    particles.push(a, c, b);
+                    particles.push(b, c, d);
                 }
             }
         }
@@ -1121,6 +1146,7 @@
 
             gl.useProgram(program);
             gl.uniform1f(timeLocation, time);
+            gl.uniform3f(corePositionLocation, 0, 0, lightCoreZ);
 
             gl.viewport(0, 0, canvas.width, canvas.height);
 
@@ -1164,12 +1190,14 @@
 
             gl.uniform1f(opacityLocation, 1.0);
             gl.uniform1f(glassStrengthLocation, 0.0);
-
-            gl.drawArrays(
-                gl.POINTS,
-                petalVertexCount,
-                centerPointCount
-            );
+            
+            // Light core
+            gl.uniform1f(coreEmissionLocation, 1.0);
+            // gl.drawArrays(
+            //     gl.TRIANGLES,
+            //     petalVertexCount,
+            //     coreVertexCount
+            // );
 
             // Enable transparency
             gl.enable(gl.BLEND);
@@ -1184,7 +1212,9 @@
 
             gl.uniform1f(opacityLocation, petalOpacity);
             gl.uniform1f(glassStrengthLocation, 1.0);
+            gl.uniform1f(coreEmissionLocation, 0.0);
 
+            // Drawing petals
             gl.drawArrays(
                 gl.TRIANGLES,
                 0,
@@ -1384,7 +1414,7 @@
             );
 
             gl.drawArrays(gl.TRIANGLES, 0, petalVertexCount);
-            gl.drawArrays(gl.POINTS, petalVertexCount, centerPointCount);
+            // gl.drawArrays(gl.POINTS, petalVertexCount, coreVertexCount);
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, null);
             gl.useProgram(program);
@@ -1408,7 +1438,7 @@
             // gl.uniform1f(shadowTimeLocation, animationTime);
 
             gl.drawArrays(gl.TRIANGLES, 0, petalVertexCount);
-            gl.drawArrays(gl.POINTS, petalVertexCount, centerPointCount);
+            // gl.drawArrays(gl.POINTS, petalVertexCount, coreVertexCount);
 
             // Restore the original shader program
             gl.useProgram(shadowProgram);
@@ -1496,14 +1526,15 @@
         const timeLocation = gl.getUniformLocation(program, "uTime");
         const opacityLocation = gl.getUniformLocation(program, "uOpacity");
         const glassStrengthLocation = gl.getUniformLocation(program, "uGlassStrength");
+        const coreEmissionLocation = gl.getUniformLocation(program, "uCoreEmission");
+        const corePositionLocation = gl.getUniformLocation(program, "uCorePosition");
 
         drawLotus();
         const petalVertexCount = particles.length;
 
-        drawReceptacle();
-        drawStamens();
+        drawLightCore();
 
-        const centerPointCount = particles.length - petalVertexCount;
+        const coreVertexCount = particles.length - petalVertexCount;
 
         uploadParticles();
 
