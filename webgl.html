@@ -97,16 +97,28 @@
 
             vec3 animatePosition(vec3 position) {
 
-                const float windAmplitude = 4.0; // horizontal movement
+                const float windAmplitude = 6.0; // horizontal movement
                 const float liftAmplitude = 1.5; // vertical movement
-                const float windFrequency = 0.90; // speed of the animation
+                const float windFrequency = 1.00; // speed of the animation
                 const float spatialFrequency = 0.02; // variation of movement across the lotus
+                const float gustFrequency = 0.5;
+                const float minimumWindStrength = 0.30; 
+                const float flutterStrength = 0.15;
+                const float flutterFrequency = 2.8;
+                const float flutterSpatialFrequency = 0.03;
 
-                float phase = uTime * windFrequency
-                    + position.x * spatialFrequency;
+                float gust = 0.8 * 0.8 * sin(uTime * gustFrequency);
+                float windStrength = mix(
+                    minimumWindStrength, 
+                    1.0, 
+                    gust
+                );
 
+                float phase = uTime * windFrequency + position.x * spatialFrequency;
+                float flutterPhase = uTime * flutterFrequency + position.y * flutterSpatialFrequency;
+                float flutter = sin(flutterPhase);
                 float sway = sin(phase);
-                float lift = cos(phase);
+                float lift = cos(phase) + flutterStrength * flutter;
 
                 vec3 movement = vec3(
                     windAmplitude * sway,
@@ -114,7 +126,7 @@
                     liftAmplitude * lift
                 );
 
-                return position + movement * aWindWeight;
+                return position + movement * aWindWeight * windStrength;
             }
         `;
 
@@ -394,6 +406,12 @@
             const baseRoughness = 0.85;
             const tipRoughness = 0.45;
 
+            // Swaying constants
+            const innerPetalFlexibility = 0.35;
+            const outerPetalFlexibility = 1.0;
+
+            const petalFlexibility = innerPetalFlexibility + (outerPetalFlexibility - innerPetalFlexibility) * t;
+
             function petalSurface(u, v) {
                 const halfWidth = maxHalfWidth * Math.pow(Math.sin(Math.PI * Math.pow(u, shapeAsymmetry)), widthExponent);
 
@@ -492,7 +510,7 @@
                 const worldZ = localZ;
 
                 // Particle flexibility
-                const windWeight = u * u;
+                const windWeight = u * u * petalFlexibility;
 
                 let secondaryVeins = 0;
                 for (let j = 1; j <= secondaryVeinCount; j++) {
