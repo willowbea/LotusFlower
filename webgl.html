@@ -62,6 +62,9 @@
         let viewAngle = viewAngleDegrees * Math.PI / 180;
         let rotationAngle = 0;
 
+        // Particle movement constants
+        const windWeightLocation = 5;
+
         // Depth sorting
         const particles = [];
 
@@ -87,11 +90,40 @@
             }
         `;
 
+        const windSource = `
+            attribute float aWindWeight;
+
+            uniform float uTime;
+
+            vec3 animatePosition(vec3 position) {
+
+                const float windAmplitude = 4.0; // horizontal movement
+                const float liftAmplitude = 1.5; // vertical movement
+                const float windFrequency = 0.90; // speed of the animation
+                const float spatialFrequency = 0.02; // variation of movement across the lotus
+
+                float phase = uTime * windFrequency
+                    + position.x * spatialFrequency;
+
+                float sway = sin(phase);
+                float lift = cos(phase);
+
+                vec3 movement = vec3(
+                    windAmplitude * sway,
+                    0.0,
+                    liftAmplitude * lift
+                );
+
+                return position + movement * aWindWeight;
+            }
+        `;
+
         const vertexSource = `
             attribute vec3 aPosition;
             attribute vec3 aColour;
             attribute vec3 aNormal;
             attribute float aTransmittance;
+            attribute float aRoughness;
 
             uniform float uRotationAngle;
             uniform float uViewAngle;
@@ -104,12 +136,21 @@
             varying mediump float vSpecular;
 
             ${lightProjectionSource}
+            ${windSource}
 
             void main() {
+                vec3 position = animatePosition(aPosition);
 
                 float directIllumination = 0.45;
                 float transmissionExponent = 0.65;
-                const float specularExponent = 5.0;
+                const float minSpecularExponent = 4.0;
+                const float maxSpecularExponent = 64.0;
+
+                float specularExponent = mix(
+                    maxSpecularExponent,
+                    minSpecularExponent,
+                    aRoughness
+                );
 
                 float cosRotation = cos(uRotationAngle);
                 float sinRotation = sin(uRotationAngle);
@@ -119,22 +160,22 @@
 
                 // Horizontal rotation
                 float rotatedX =
-                    aPosition.x * cosRotation -
-                    aPosition.y * sinRotation;
+                    position.x * cosRotation
+                    - position.y * sinRotation;
 
                 float rotatedY =
-                    aPosition.x * sinRotation +
-                    aPosition.y * cosRotation;
+                    position.x * sinRotation
+                    + position.y * cosRotation;
 
                 // Vertical projection
                 float projectedY =
                     rotatedY * cosView -
-                    aPosition.z * sinView;
+                    position.z * sinView;
 
                 // Camera depth
                 float depth =
                     rotatedY * sinView +
-                    aPosition.z * cosView;
+                    position.z * cosView;
 
                 // Convert to WebGL coordinates
                 float clipX = 2.0 * rotatedX / uCanvasSize.x;
@@ -142,7 +183,7 @@
                 float clipZ = -depth / 500.0;
 
                 gl_Position = vec4(clipX, clipY, clipZ, 1.0);
-                vec4 lightPosition = projectFromLight(aPosition);
+                vec4 lightPosition = projectFromLight(position);
 
                 vShadowCoord = lightPosition.xyz*0.5 + 0.5;
 
@@ -206,10 +247,13 @@
             attribute vec3 aPosition;
 
             ${lightProjectionSource}
+            ${windSource}
 
             void main() {
 
-                gl_Position = projectFromLight(aPosition);
+                vec3 position = animatePosition(aPosition);
+
+                gl_Position = projectFromLight(position);
 
                 gl_PointSize = 3.0;
             }
@@ -346,6 +390,10 @@
             const secondaryVeinCurvature = 0.10;
             const secondaryVeinHeight = 0.25;
 
+            // Material roughness
+            const baseRoughness = 0.85;
+            const tipRoughness = 0.45;
+
             function petalSurface(u, v) {
                 const halfWidth = maxHalfWidth * Math.pow(Math.sin(Math.PI * Math.pow(u, shapeAsymmetry)), widthExponent);
 
@@ -418,6 +466,8 @@
                 const u = Math.random(); // percentage of the way along the petal (0 = base, 1 = tip)
                 const v = Math.random() * 2 - 1; // ranges from [-1,1] - width depends on this.
                 
+                const roughness = baseRoughness + (tipRoughness - baseRoughness) * u;
+
                 const centerThickness = baseThickness + (tipThickness - baseThickness) * u;
                 const thickness = centerThickness * (1 - edgeThinning * v * v);
 
@@ -440,6 +490,9 @@
                 const worldX = petalCenterX - lotusCenterX + rotatedX;
                 const worldY = petalCenterY - lotusCenterY + rotatedY;
                 const worldZ = localZ;
+
+                // Particle flexibility
+                const windWeight = u * u;
 
                 let secondaryVeins = 0;
                 for (let j = 1; j <= secondaryVeinCount; j++) {
@@ -477,7 +530,9 @@
                     z: worldZ,
                     colour: colour,
                     normal: [normalX, normalY, normalZ],
-                    transmittance: transmittance
+                    transmittance: transmittance,
+                    roughness: roughness,
+                    windWeight: windWeight
                 });
             }
         }
@@ -623,7 +678,9 @@
 
         function uploadParticles() {
 
-            const floatsPerParticle = 10;
+            const floatsPerParticle = 11;
+            const defaultRoughness = 0.85;
+
             const vertexData = new Float32Array(particles.length * floatsPerParticle);
 
             for (let i = 0; i < particles.length; i++) {
@@ -650,6 +707,9 @@
 
                 // Material transmittance
                 vertexData[offset + 9] = particle.transmittance ?? 0.0; // default to zero transmittance if there is none
+
+                // Material roughness
+                vertexData[offset + 10] = particle.roughness ?? defaultRoughness;
             }
 
             // Create and fill GPU buffer
@@ -665,12 +725,10 @@
 
             // Attribute locations
             const positionLocation = gl.getAttribLocation(program, "aPosition");
-
             const colourLocation = gl.getAttribLocation(program, "aColour");
-
             const normalLocation = gl.getAttribLocation(program, "aNormal");
-
             const transmittanceLocation = gl.getAttribLocation(program, "aTransmittance");
+            const roughnessLocation = gl.getAttribLocation(program, "aRoughness");
 
             // Each particle contains 36 bytes
             const stride = floatsPerParticle * Float32Array.BYTES_PER_ELEMENT;
@@ -705,9 +763,51 @@
                 false,
                 stride,
                 9 * Float32Array.BYTES_PER_ELEMENT
-            );        }
+            );  
+            
+            /// Roughness attribute
+            gl.enableVertexAttribArray(roughnessLocation);
+            gl.vertexAttribPointer(
+                roughnessLocation,
+                1,
+                gl.FLOAT,
+                false,
+                stride,
+                10 * Float32Array.BYTES_PER_ELEMENT
+            );
 
-        function renderLotus() {
+            // Separate GPU buffer
+            const windData = new Float32Array(particles.length);
+            for (let i = 0; i < particles.length; i++) {
+                windData[i] = particles[i].windWeight ?? 0.0;
+            }
+            
+            const windBuffer = gl.createBuffer();
+            
+            gl.bindBuffer(gl.ARRAY_BUFFER, windBuffer);
+
+            gl.bufferData(
+                gl.ARRAY_BUFFER,
+                windData,
+                gl.STATIC_DRAW
+            );
+
+            gl.enableVertexAttribArray(windWeightLocation);
+
+            gl.vertexAttribPointer(
+                windWeightLocation,
+                1,
+                gl.FLOAT,
+                false,
+                0,
+                0
+            );
+        }
+
+        function renderLotus(time) {
+
+            gl.useProgram(program);
+            gl.uniform1f(timeLocation, time);
 
             gl.viewport(0, 0, canvas.width, canvas.height);
 
@@ -799,6 +899,10 @@
 
             gl.bindAttribLocation(
                 shadowProgram, 0, "aPosition"
+            );
+            
+            gl.bindAttribLocation(
+                shadowProgram, windWeightLocation, "aWindWeight"
             );
 
             gl.linkProgram(shadowProgram);
@@ -904,7 +1008,10 @@
         }
 
         // Rendering into frame buffer
-        function renderShadowMap() {
+        function renderShadowMap(time) {
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, null);
+
             gl.bindFramebuffer(
                 gl.FRAMEBUFFER,
                 shadowMap.framebuffer
@@ -913,6 +1020,7 @@
             gl.viewport(0,0, shadowSize, shadowSize);
 
             gl.useProgram(shadowProgram);
+            gl.uniform1f(shadowTimeLocation, time);
 
             gl.enable(gl.DEPTH_TEST);
             gl.depthMask(true);
@@ -928,8 +1036,9 @@
             gl.useProgram(program);
         }
 
-        function renderLightView() {
+        function renderLightView(time) {
             gl.useProgram(shadowProgram);
+            gl.uniform1f(shadowTimeLocation, time);
 
             gl.viewport(0, 0, canvas.width, canvas.height);
 
@@ -947,6 +1056,9 @@
             gl.drawArrays(gl.POINTS, 0, particles.length);
 
             // Restore the original shader program
+            gl.useProgram(shadowProgram);
+            gl.uniform1f(shadowTimeLocation, time);
+
             gl.useProgram(program);
         }
 
@@ -966,8 +1078,6 @@
             if (event.key.toLowerCase() === "d") {
 
                 showLightView = !showLightView;
-
-                requestRender();
             }
         });
 
@@ -991,38 +1101,15 @@
 
             previousMouseX = event.clientX;
             previousMouseY = event.clientY;
-
-            requestRender();
         });
 
         canvas.addEventListener("pointerup", () => {
             isDragging = false;
-            requestRender();
         });
 
         canvas.addEventListener("pointercancel", () => {
             isDragging = false;
-            requestRender();
         });
-
-        function requestRender() {
-
-            if (!renderPending) {
-
-                renderPending = true;
-
-                requestAnimationFrame(() => {
-
-                    if (showLightView) {
-                        renderLightView();
-                    } else {
-                        renderLotus();
-                    }
-
-                    renderPending = false;
-                });
-            }
-        }
 
         const vertexShader = compileShader(gl.VERTEX_SHADER, vertexSource);
         const fragmentShader = compileShader(gl.FRAGMENT_SHADER, fragmentSource);
@@ -1033,6 +1120,8 @@
         gl.attachShader(program, fragmentShader);
 
         gl.bindAttribLocation(program, 0, "aPosition");
+        gl.bindAttribLocation(program, windWeightLocation, "aWindWeight");
+
         gl.linkProgram(program);
 
         if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
@@ -1045,6 +1134,7 @@
         const viewLocation = gl.getUniformLocation(program, "uViewAngle");
         const shadowMapLocation = gl.getUniformLocation(program, "uShadowMap");
         const canvasSizeLocation = gl.getUniformLocation(program, "uCanvasSize");
+        const timeLocation = gl.getUniformLocation(program, "uTime");
 
         drawLotus();
         drawReceptacle();
@@ -1053,11 +1143,31 @@
         uploadParticles();
 
         const shadowProgram = createShadowProgram();
+        const shadowTimeLocation = gl.getUniformLocation(shadowProgram, "uTime");
+
         const shadowMap = createShadowMap();
 
-        renderShadowMap();
+        let animationStart = null;
 
-        renderLotus();
+        function animate(timestamp) {
+
+            if (animationStart === null) {
+                animationStart = timestamp;
+            }
+
+            const time = (timestamp - animationStart) / 1000;
+
+            if (showLightView) {
+                renderLightView(time);
+            } else {
+                renderShadowMap(time);
+                renderLotus(time);
+            }
+
+            requestAnimationFrame(animate);
+        }
+
+        requestAnimationFrame(animate);
 
         console.log("Shadow map created successfully");
 
