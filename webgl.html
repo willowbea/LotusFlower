@@ -656,34 +656,54 @@
             varying mediump vec2 vUV;
             uniform float uFogTime;
 
+            // 3D fog
+            uniform float uFogRotationAngle;
+            uniform float uFogViewAngle;
+            uniform vec2 uFogCanvasSize;
+
             // Generating deterministic pseudo-random values
-            float hash(vec2 p) {
+            float hash(vec3 p) {
                 return fract(
-                    sin(dot(p, vec2(127.1, 311.7))) * 43758.5453
+                    sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453
                 );
             }
 
             // Smoothly interpolating between random values
-            float noise(vec2 p) {
-                vec2 cell = floor(p);
-                vec2 fraction = fract(p);
+            float noise(vec3 p) {
 
-                vec2 smoothFraction = fraction * fraction * (3.0 - 2.0 * fraction);
+                vec3 cell = floor(p);
+                vec3 fraction = fract(p);
+
+                vec3 f = fraction * fraction
+                    * (3.0 - 2.0 * fraction);
 
                 float a = hash(cell);
-                float b = hash(cell + vec2(1.0, 0.0));
-                float c = hash(cell + vec2(0.0, 1.0));
-                float d = hash(cell + vec2(1.0, 1.0));
+                float b = hash(cell + vec3(1.0, 0.0, 0.0));
+                float c = hash(cell + vec3(0.0, 1.0, 0.0));
+                float d = hash(cell + vec3(1.0, 1.0, 0.0));
 
-                return mix(
-                    mix(a, b, smoothFraction.x),
-                    mix(c, d, smoothFraction.x),
-                    smoothFraction.y
+                float e = hash(cell + vec3(0.0, 0.0, 1.0));
+                float f0 = hash(cell + vec3(1.0, 0.0, 1.0));
+                float g = hash(cell + vec3(0.0, 1.0, 1.0));
+                float h = hash(cell + vec3(1.0, 1.0, 1.0));
+
+                float bottom = mix(
+                    mix(a, b, f.x),
+                    mix(c, d, f.x),
+                    f.y
                 );
+
+                float top = mix(
+                    mix(e, f0, f.x),
+                    mix(g, h, f.x),
+                    f.y
+                );
+
+                return mix(bottom, top, f.z);
             }
 
             // Combining noise at different scales
-            float fbm(vec2 p) {
+            float fbm(vec3 p) {
                 float value = 0.0;
                 float amplitude = 0.5;
 
@@ -696,28 +716,109 @@
                 return value;
             }
 
-            // Controling fog's appearance, movement and opacity
-            void main() {
-                const float fogStrength = 0.35;
-                const float fogSpeed = 0.05;
-                const vec3 fogColour = vec3(0.50, 0.54, 0.62);
+            vec3 cameraToWorld(vec3 p) {
 
-                vec2 p = vUV - 0.5;
-                
-                vec2 drift = vec2(uFogTime * fogSpeed, -uFogTime * fogSpeed * 0.5);
+                float cosRotation = cos(uFogRotationAngle);
+                float sinRotation = sin(uFogRotationAngle);
 
-                float clouds = fbm(p * vec2(3.0, 7.0) + drift);
+                float cosView = cos(uFogViewAngle);
+                float sinView = sin(uFogViewAngle);
 
-                float mist = smoothstep(0.25, 0.75, clouds);
+                float rotatedY = p.y * cosView
+                    + p.z * sinView;
 
-                // Gradually dissapearing towards the canvas edges
-                float envelope = 1.0 - smoothstep(
-                    0.15, 
-                    0.65,
-                    length(p * vec2(1.0, 1.45))
+                return vec3(
+                    p.x * cosRotation + rotatedY * sinRotation,
+                    -p.x * sinRotation + rotatedY * cosRotation,
+                    -p.y * sinView + p.z * cosView
+                );
+            }
+
+            const vec3 fogCentre = vec3(0.0, 0.0, 25.0);
+            const vec3 fogRadii = vec3(260.0, 260.0, 90.0);
+
+            const float fogDensity = 0.009;
+            const float fogSpeed = 0.05;
+
+            float getFogDensity(vec3 position) {
+
+                vec3 relative = (position - fogCentre) / fogRadii;
+
+                float distance = length(relative);
+
+                float envelope = 1.0
+                    - smoothstep(0.3, 1.0, distance);
+
+                vec3 drift = vec3(
+                    uFogTime * fogSpeed,
+                    -uFogTime * fogSpeed * 0.5,
+                    uFogTime * fogSpeed * 0.3
                 );
 
-                float opacity = mist * envelope * fogStrength;
+                float clouds = fbm(
+                    position * vec3(0.018, 0.018, 0.045)
+                    + drift
+                );
+
+                float mist = smoothstep(0.28, 0.65, clouds);
+
+                return mist * envelope * fogDensity;
+            }
+
+            // Controling fog's appearance, movement and opacity
+            void main() {
+
+                const int marchSteps = 24;
+                const vec3 fogColour = vec3(0.50, 0.54, 0.62);
+
+                vec2 screen = (vUV - 0.5) * uFogCanvasSize;
+                screen.y = -screen.y;
+
+                vec3 rayOrigin = cameraToWorld(
+                    vec3(screen, 0.0)
+                );
+
+                vec3 rayDirection = cameraToWorld(
+                    vec3(0.0, 0.0, 1.0)
+                );
+
+                // Determine where the ray intersects the fog ellipsoid
+                vec3 o = (rayOrigin - fogCentre) / fogRadii;
+                vec3 d = rayDirection / fogRadii;
+
+                float a = dot(d, d);
+                float b = dot(o, d);
+                float c = dot(o, o) - 1.0;
+
+                float discriminant = b * b - a * c;
+
+                if (discriminant <= 0.0) {
+                    gl_FragColor = vec4(0.0);
+                    return;
+                }
+
+                float nearDepth = (-b + sqrt(discriminant)) / a;
+                float farDepth = (-b - sqrt(discriminant)) / a;
+
+                float stepSize = (nearDepth - farDepth)
+                    / float(marchSteps);
+
+                float opticalDepth = 0.0;
+
+                for (int i = 0; i < marchSteps; i++) {
+
+                    float depth = nearDepth
+                        - (float(i) + 0.5) * stepSize;
+
+                    vec3 position = rayOrigin
+                        + rayDirection * depth;
+
+                    opticalDepth += getFogDensity(position)
+                        * stepSize;
+                }
+
+                float opacity = 1.0 - exp(-opticalDepth);
+
                 gl_FragColor = vec4(fogColour, opacity);
             }
         `;
@@ -1309,6 +1410,14 @@
         function renderFog(time) {
             gl.useProgram(fogProgram);
             gl.uniform1f(fogTimeLocation, time);
+            gl.uniform1f(fogRotationLocation, rotationAngle);
+            gl.uniform1f(fogViewLocation, viewAngle);
+
+            gl.uniform2f(
+                fogCanvasSizeLocation,
+                canvas.width,
+                canvas.height
+            );
 
             gl.disable(gl.DEPTH_TEST);
             gl.depthMask(false);
@@ -1544,10 +1653,7 @@
 
             gl.enable(gl.DEPTH_TEST);
 
-            // gl.uniform1f(shadowTimeLocation, animationTime);
-
             gl.drawArrays(gl.TRIANGLES, 0, petalVertexCount);
-            // gl.drawArrays(gl.POINTS, petalVertexCount, coreVertexCount);
 
             // Restore the original shader program
             gl.useProgram(shadowProgram);
@@ -1648,26 +1754,39 @@
         uploadParticles();
 
         const shadowProgram = createShadowProgram();
-        const shadowTimeLocation = gl.getUniformLocation(shadowProgram, "uTime");
+
+        const shadowTimeLocation = gl.getUniformLocation(
+            shadowProgram, "uTime"
+        );
 
         const shadowMap = createShadowMap();
 
-        // Fog
+        // Fog program
         const fogProgram = gl.createProgram();
+
         gl.attachShader(
             fogProgram,
             compileShader(gl.VERTEX_SHADER, fogVertexSource)
         );
+
         gl.attachShader(
             fogProgram,
             compileShader(gl.FRAGMENT_SHADER, fogFragmentSource)
         );
+
         gl.bindAttribLocation(fogProgram, 0, "aFogPosition");
+
         gl.linkProgram(fogProgram);
+
         if (!gl.getProgramParameter(fogProgram, gl.LINK_STATUS)) {
             throw new Error(gl.getProgramInfoLog(fogProgram));
         }
+
+        // Fog uniforms
         const fogTimeLocation = gl.getUniformLocation(fogProgram, "uFogTime");
+        const fogRotationLocation = gl.getUniformLocation(fogProgram, "uFogRotationAngle");
+        const fogViewLocation = gl.getUniformLocation(fogProgram, "uFogViewAngle");
+        const fogCanvasSizeLocation = gl.getUniformLocation(fogProgram, "uFogCanvasSize");
 
         const fogVertices = new Float32Array([
             -1, -1,
