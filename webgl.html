@@ -640,6 +640,88 @@
             }
         `;
 
+        const fogVertexSource = `
+            attribute vec2 aFogPosition;
+
+            varying mediump vec2 vUV;   
+
+            void main() {
+                vUV = aFogPosition * 0.5 + 0.5;
+                gl_Position = vec4(aFogPosition, 0.0, 1.0);
+            }
+        `;
+
+        const fogFragmentSource = `
+            precision highp float;
+            varying mediump vec2 vUV;
+            uniform float uFogTime;
+
+            // Generating deterministic pseudo-random values
+            float hash(vec2 p) {
+                return fract(
+                    sin(dot(p, vec2(127.1, 311.7))) * 43758.5453
+                );
+            }
+
+            // Smoothly interpolating between random values
+            float noise(vec2 p) {
+                vec2 cell = floor(p);
+                vec2 fraction = fract(p);
+
+                vec2 smoothFraction = fraction * fraction * (3.0 - 2.0 * fraction);
+
+                float a = hash(cell);
+                float b = hash(cell + vec2(1.0, 0.0));
+                float c = hash(cell + vec2(0.0, 1.0));
+                float d = hash(cell + vec2(1.0, 1.0));
+
+                return mix(
+                    mix(a, b, smoothFraction.x),
+                    mix(c, d, smoothFraction.x),
+                    smoothFraction.y
+                );
+            }
+
+            // Combining noise at different scales
+            float fbm(vec2 p) {
+                float value = 0.0;
+                float amplitude = 0.5;
+
+                for (int i = 0; i < 4; i++) {
+                    value += amplitude * noise(p);
+
+                    p *= 2.0;
+                    amplitude *= 0.5;
+                }
+                return value;
+            }
+
+            // Controling fog's appearance, movement and opacity
+            void main() {
+                const float fogStrength = 0.35;
+                const float fogSpeed = 0.05;
+                const vec3 fogColour = vec3(0.50, 0.54, 0.62);
+
+                vec2 p = vUV - 0.5;
+                
+                vec2 drift = vec2(uFogTime * fogSpeed, -uFogTime * fogSpeed * 0.5);
+
+                float clouds = fbm(p * vec2(3.0, 7.0) + drift);
+
+                float mist = smoothstep(0.25, 0.75, clouds);
+
+                // Gradually dissapearing towards the canvas edges
+                float envelope = 1.0 - smoothstep(
+                    0.15, 
+                    0.65,
+                    length(p * vec2(1.0, 1.45))
+                );
+
+                float opacity = mist * envelope * fogStrength;
+                gl_FragColor = vec4(fogColour, opacity);
+            }
+        `;
+
         function drawPetal(petalCenterX, petalCenterY, angle, petalLength, maxHalfWidth, numPoints, t, isCorePetal, isMiddlePetal = false) {
             // Petal colouring constants
             const baseHue = 32;
@@ -1193,11 +1275,6 @@
             
             // Light core
             gl.uniform1f(coreEmissionLocation, 1.0);
-            // gl.drawArrays(
-            //     gl.TRIANGLES,
-            //     petalVertexCount,
-            //     coreVertexCount
-            // );
 
             // Enable transparency
             gl.enable(gl.BLEND);
@@ -1224,6 +1301,38 @@
             // Restore WebGL settings
             gl.depthMask(true);
             gl.disable(gl.BLEND);
+
+            // Fog
+            renderFog(time);
+        }
+
+        function renderFog(time) {
+            gl.useProgram(fogProgram);
+            gl.uniform1f(fogTimeLocation, time);
+
+            gl.disable(gl.DEPTH_TEST);
+            gl.depthMask(false);
+
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+            
+            gl.bindBuffer(gl.ARRAY_BUFFER, fogBuffer);
+
+            gl.enableVertexAttribArray(0);
+            
+            gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+            // Restoring lotus rendering settings
+            gl.bindBuffer(gl.ARRAY_BUFFER, lotusPositionBuffer);
+            gl.vertexAttribPointer(0, 3, gl.FLOAT, false, lotusPositionStride, 0);
+
+            gl.depthMask(true);
+            gl.enable(gl.DEPTH_TEST);
+            gl.disable(gl.BLEND);
+
+            gl.useProgram(program);
         }
 
         function hslToRgb(h, s, l) {
@@ -1542,6 +1651,43 @@
         const shadowTimeLocation = gl.getUniformLocation(shadowProgram, "uTime");
 
         const shadowMap = createShadowMap();
+
+        // Fog
+        const fogProgram = gl.createProgram();
+        gl.attachShader(
+            fogProgram,
+            compileShader(gl.VERTEX_SHADER, fogVertexSource)
+        );
+        gl.attachShader(
+            fogProgram,
+            compileShader(gl.FRAGMENT_SHADER, fogFragmentSource)
+        );
+        gl.bindAttribLocation(fogProgram, 0, "aFogPosition");
+        gl.linkProgram(fogProgram);
+        if (!gl.getProgramParameter(fogProgram, gl.LINK_STATUS)) {
+            throw new Error(gl.getProgramInfoLog(fogProgram));
+        }
+        const fogTimeLocation = gl.getUniformLocation(fogProgram, "uFogTime");
+
+        const fogVertices = new Float32Array([
+            -1, -1,
+            1, -1,
+            -1, 1,
+            -1, 1,
+            1, -1,
+            1, 1
+        ]);
+
+        // Remembering existing lotus position buffer
+        const lotusPositionBuffer = gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+        const lotusPositionStride = gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_STRIDE);
+        const fogBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, fogBuffer);
+        gl.bufferData(
+            gl.ARRAY_BUFFER,
+            fogVertices,
+            gl.STATIC_DRAW
+        );
 
         let animationStart = null;
 
